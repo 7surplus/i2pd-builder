@@ -1,0 +1,138 @@
+# Runs in the PUBLIC builder repository (copied there by builder/setup.sh), never in the private one.
+# It builds a commit of the private repository and publishes the release back into it. Started by `release.sh --side`.
+# Everything printed here is public: no artifacts, no document files on the runner, no other triggers than by hand.
+name: sidebuild
+run-name: build ${{ inputs.tag }} ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: commit of the private repository
+        required: true
+      tag:
+        description: release tag, vA.B.C-plus.N
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sidebuild
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SOURCE_REPO: ${{ vars.SOURCE_REPO }}
+      TAG: ${{ inputs.tag }}
+      SHA: ${{ inputs.sha }}
+      ABIS: ${{ vars.ABIS || 'arm64-v8a' }}
+      APP_ID: ${{ vars.APP_ID || 'org.purplei2p.i2pd.plus' }}
+    steps:
+      - name: Inputs
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-plus\.[0-9]+$ ]] || { echo "::error::bad tag"; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::bad commit id"; exit 1; }
+
+      # Documents are not even downloaded (a sparse checkout fetches no other blobs)
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          token: ${{ secrets.PRIVATE_TOKEN }}
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+          submodules: recursive
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !*.md
+            !/docs/
+            !/proposals/
+
+      - name: Script tests
+        run: |
+          set -e
+          scripts/test_versions.sh
+          scripts/versions.sh check "$TAG"
+
+      - name: Android patches
+        run: bash apply-fork.sh --android
+
+      - uses: ./.github/actions/setup-android-native
+        id: android
+
+      - uses: ./.github/actions/setup-ccache
+        with:
+          key: ccache-android-${{ steps.android.outputs.ndk-version }}-${{ env.ABIS }}
+          compiler-id: ndk-${{ steps.android.outputs.ndk-version }}
+          ndk: 'true'
+          max-size: 800M
+
+      - uses: ./.github/actions/native-deps
+        with:
+          abis: ${{ env.ABIS }}
+          ndk-version: ${{ steps.android.outputs.ndk-version }}
+
+      # No debug-key fallback: a release from here must be installable over the previous one
+      - name: Signing key
+        env:
+          ANDROID_KEY: ${{ secrets.ANDROID_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$ANDROID_KEY" ] || { echo "::error::secret ANDROID_KEY is missing"; exit 1; }
+          KS="$RUNNER_TEMP/release.keystore"
+          echo "$ANDROID_KEY" | jq -r '.keystoreBase64' | base64 -d > "$KS"
+          SP=$(echo "$ANDROID_KEY" | jq -r '.storePassword'); KA=$(echo "$ANDROID_KEY" | jq -r '.keyAlias'); KP=$(echo "$ANDROID_KEY" | jq -r '.keyPassword')
+          for v in "$SP" "$KA" "$KP"; do echo "::add-mask::$v"; done
+          keytool -list -keystore "$KS" -storepass "$SP" -alias "$KA" > /dev/null
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$KS" "$SP" "$KA" "$KP" > keystore.properties
+
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+
+      - name: Unit tests
+        run: >-
+          ./gradlew --continue :config:test :native:testDebugUnitTest :service:testDebugUnitTest
+          :app:testDebugUnitTest :privatebin:testDebugUnitTest
+
+      - name: Build APK
+        run: |
+          ./gradlew :app:assembleRelease -Pabis="$ABIS" -PappId="$APP_ID" \
+            -PversionName="$(scripts/versions.sh name "$TAG")" -PversionCode="$(scripts/versions.sh code "$TAG")"
+
+      - name: Files of the release
+        run: |
+          set -euo pipefail
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          mkdir out
+          cp app/build/outputs/apk/release/*.apk out/
+          for f in out/*.apk; do "$APKSIGNER" verify "$f"; done
+          OBJCOPY=$(find "$ANDROID_HOME/ndk" -name llvm-objcopy | sort -V | tail -1)
+          while IFS= read -r so; do
+            abi=$(basename "$(dirname "$so")")
+            "$OBJCOPY" --strip-debug "$so" "out/symbols-$abi-libi2pd.so"
+          done < <(find native/build app/build -path '*/obj/local/*/libi2pd.so')
+          (cd out && sha256sum -- *.apk > SHA256SUMS.txt)
+
+      # Into the private repository. The release call creates the tag on $SHA.
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
+        run: |
+          set -euo pipefail
+          I2PD_SHA=$(git rev-parse HEAD:binary/jni/i2pd)
+          YGG_SHA=$(git rev-parse HEAD:binary/jni/yggdrasil-ng)
+          gh release create "$TAG" out/* --repo "$SOURCE_REPO" --target "$SHA" \
+            --title "$TAG" --notes "i2pd core ${I2PD_SHA:0:10}, Yggdrasil-ng ${YGG_SHA:0:10}, ABIs: ${ABIS}"
+
+      - name: Prune old releases
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
+        run: |
+          gh release list --repo "$SOURCE_REPO" --limit 1000 --json tagName --jq '.[].tagName' | while read -r t; do
+            if [ "$t" != "$TAG" ] && grep -Eq '^v[0-9]' <<<"$t"; then
+              gh release delete "$t" --repo "$SOURCE_REPO" --cleanup-tag -y >/dev/null || true
+            fi
+          done
